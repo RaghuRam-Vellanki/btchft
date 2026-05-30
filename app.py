@@ -18,6 +18,9 @@ import websockets
 from fastapi import FastAPI
 from fastapi.responses import HTMLResponse, JSONResponse
 
+from signals import SignalGenerator
+from paper import PaperTrader
+
 SYMBOL = "btcusdt"
 DEPTH_LEVELS = 20
 WS_URL = f"wss://stream.binance.com:9443/ws/{SYMBOL}@depth{DEPTH_LEVELS}@100ms"
@@ -53,6 +56,9 @@ features_history: Deque[FeatureSnapshot] = deque(
 obi_raw_rolling: Deque[float] = deque(
     maxlen=int(ROLLING_WINDOW_SEC / FEATURE_INTERVAL_SEC)
 )
+
+sig_gen = SignalGenerator()
+paper = PaperTrader()
 
 
 async def consume_depth() -> None:
@@ -117,6 +123,9 @@ async def feature_loop() -> None:
         snap = compute_features()
         if snap is not None:
             features_history.append(snap)
+            sig = sig_gen.evaluate(snap)
+            paper.on_signal(sig, snap)
+            paper.on_tick(snap)
         await asyncio.sleep(FEATURE_INTERVAL_SEC)
 
 
@@ -179,6 +188,59 @@ def history(n: int = 120):
     ]
 
 
+@app.get("/api/signals")
+def signals(n: int = 20):
+    last = sig_gen.last_signal
+    hist = list(sig_gen.history)[-n:]
+    return {
+        "current": (
+            None
+            if last is None
+            else {
+                "ts": last.ts,
+                "direction": last.direction,
+                "confidence": last.confidence,
+                "obi_z": last.obi_z,
+                "microprice_lean_bps": last.microprice_lean_bps,
+                "reason": last.reason,
+            }
+        ),
+        "history": [
+            {
+                "ts": s.ts,
+                "direction": s.direction,
+                "obi_z": s.obi_z,
+                "microprice_lean_bps": s.microprice_lean_bps,
+                "reason": s.reason,
+            }
+            for s in hist
+        ],
+    }
+
+
+@app.get("/api/paper")
+def paper_state(n: int = 20):
+    mtm = paper.mtm(features_history[-1]) if features_history else None
+    closed = list(paper.closed_trades)[-n:]
+    return {
+        "open": mtm,
+        "stats": paper.stats(),
+        "recent_trades": [
+            {
+                "direction": t.direction,
+                "entry_ts": t.entry_ts,
+                "exit_ts": t.exit_ts,
+                "entry_price": t.entry_price,
+                "exit_price": t.exit_price,
+                "pnl_usd": t.pnl_usd,
+                "exit_reason": t.exit_reason,
+                "entry_obi_z": t.entry_obi_z,
+            }
+            for t in closed
+        ],
+    }
+
+
 INDEX_HTML = """<!doctype html>
 <html><head><meta charset="utf-8"/>
 <title>btc-microstructure</title>
@@ -186,18 +248,30 @@ INDEX_HTML = """<!doctype html>
 *{box-sizing:border-box}body{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;
 background:#0a0e14;color:#d3d3d3;padding:24px;margin:0;}
 h1{color:#5fb3b3;margin:0 0 4px;font-size:18px;letter-spacing:.04em;}
-.sub{color:#7a8b99;font-size:11px;margin-bottom:24px;}
-.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(140px,1fr));gap:18px;margin-bottom:20px;}
-.cell{background:#11161c;border:1px solid #1f2937;padding:14px;border-radius:6px;}
+.sub{color:#7a8b99;font-size:11px;margin-bottom:18px;}
+.section-title{font-size:10px;color:#7a8b99;margin:18px 0 8px;letter-spacing:.1em;text-transform:uppercase;}
+.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(140px,1fr));gap:12px;}
+.cell{background:#11161c;border:1px solid #1f2937;padding:12px 14px;border-radius:6px;}
 .label{color:#7a8b99;font-size:10px;text-transform:uppercase;letter-spacing:.1em;margin-bottom:6px;}
-.value{font-size:22px;color:#e1e4e8;font-weight:500;}
-.value.pos{color:#7bd88f;}.value.neg{color:#fc618d;}
-canvas{width:100%;height:280px;background:#11161c;border:1px solid #1f2937;border-radius:6px;display:block;}
+.value{font-size:20px;color:#e1e4e8;font-weight:500;}
+.value.pos{color:#7bd88f;}.value.neg{color:#fc618d;}.value.flat{color:#a0a8b0;}
+.value.long{color:#7bd88f;}.value.short{color:#fc618d;}.value.neutral{color:#7a8b99;}
+canvas{width:100%;height:220px;background:#11161c;border:1px solid #1f2937;border-radius:6px;display:block;}
 .status{font-size:11px;color:#7a8b99;margin-top:10px;}
-.chart-title{font-size:11px;color:#7a8b99;margin:18px 0 6px;letter-spacing:.06em;text-transform:uppercase;}
+table{width:100%;border-collapse:collapse;font-size:11px;margin-top:4px;
+background:#11161c;border:1px solid #1f2937;border-radius:6px;overflow:hidden;}
+th,td{padding:7px 12px;text-align:left;border-bottom:1px solid #1f2937;}
+th{color:#7a8b99;text-transform:uppercase;letter-spacing:.08em;font-weight:normal;font-size:10px;}
+tr:last-child td{border-bottom:none;}
+td.pos{color:#7bd88f;}td.neg{color:#fc618d;}
+.openpos-row{display:flex;gap:24px;flex-wrap:wrap;background:#11161c;border:1px solid #1f2937;
+border-radius:6px;padding:14px;}
+.openpos-row > div{min-width:90px;}
 </style></head><body>
 <h1>btc-microstructure</h1>
-<div class="sub">phase A &mdash; binance btc/usdt l2 depth, top-5 obi z-score &middot; updates 1Hz</div>
+<div class="sub">phase A+B &mdash; l2 features &middot; obi signal &middot; paper trader &middot; 1Hz</div>
+
+<div class="section-title">features (top-5 obi over 1h rolling)</div>
 <div class="grid">
   <div class="cell"><div class="label">mid</div><div class="value" id="mid">&mdash;</div></div>
   <div class="cell"><div class="label">microprice</div><div class="value" id="micro">&mdash;</div></div>
@@ -205,13 +279,44 @@ canvas{width:100%;height:280px;background:#11161c;border:1px solid #1f2937;borde
   <div class="cell"><div class="label">obi raw</div><div class="value" id="obi">&mdash;</div></div>
   <div class="cell"><div class="label">obi z-score</div><div class="value" id="obiz">&mdash;</div></div>
 </div>
-<div class="chart-title">obi z-score (last 5 min)</div>
+
+<div class="section-title">signal &amp; paper pnl</div>
+<div class="grid">
+  <div class="cell"><div class="label">current signal</div><div class="value" id="sig">&mdash;</div></div>
+  <div class="cell"><div class="label">total pnl ($)</div><div class="value" id="pnl">&mdash;</div></div>
+  <div class="cell"><div class="label">win rate</div><div class="value" id="wr">&mdash;</div></div>
+  <div class="cell"><div class="label">trades</div><div class="value" id="nt">&mdash;</div></div>
+  <div class="cell"><div class="label">avg pnl ($)</div><div class="value" id="avg">&mdash;</div></div>
+</div>
+
+<div id="openpos-wrap" style="display:none;">
+  <div class="section-title">open position</div>
+  <div class="openpos-row">
+    <div><div class="label">side</div><div class="value" id="op-side">&mdash;</div></div>
+    <div><div class="label">entry</div><div class="value" id="op-entry">&mdash;</div></div>
+    <div><div class="label">current</div><div class="value" id="op-cur">&mdash;</div></div>
+    <div><div class="label">age (s)</div><div class="value" id="op-age">&mdash;</div></div>
+    <div><div class="label">unrealized ($)</div><div class="value" id="op-pnl">&mdash;</div></div>
+  </div>
+</div>
+
+<div class="section-title">obi z-score (last 5 min)</div>
 <canvas id="chart"></canvas>
+
+<div class="section-title">recent paper trades</div>
+<table id="trades">
+<thead><tr><th>closed</th><th>side</th><th>entry</th><th>exit</th><th>pnl ($)</th><th>reason</th><th>entry obi_z</th></tr></thead>
+<tbody><tr><td colspan="7" style="color:#7a8b99;text-align:center;padding:14px;">no trades yet</td></tr></tbody>
+</table>
+
 <div class="status" id="status">connecting&hellip;</div>
 <script>
-const c=document.getElementById('chart'),ctx=c.getContext('2d');
-function fit(){c.width=c.clientWidth;c.height=c.clientHeight;}
+const canv=document.getElementById('chart'),ctx=canv.getContext('2d');
+function fit(){canv.width=canv.clientWidth;canv.height=canv.clientHeight;}
 window.addEventListener('resize',fit);fit();
+function fmt(n,d){if(n==null||isNaN(n))return '—';return n.toFixed(d==null?2:d);}
+function tstr(t){return new Date(t*1000).toLocaleTimeString();}
+
 async function tick(){
   try{
     const s=await(await fetch('/api/state')).json();
@@ -219,20 +324,69 @@ async function tick(){
       document.getElementById('status').textContent='warming up… ws '+(s.ws_connected?'connected':'disconnected');
       return;
     }
-    document.getElementById('mid').textContent=s.mid.toFixed(2);
-    document.getElementById('micro').textContent=s.microprice.toFixed(2);
-    document.getElementById('spread').textContent=s.spread_bps.toFixed(2);
-    const o=document.getElementById('obi');o.textContent=s.obi_raw.toFixed(3);
+    document.getElementById('mid').textContent=fmt(s.mid);
+    document.getElementById('micro').textContent=fmt(s.microprice);
+    document.getElementById('spread').textContent=fmt(s.spread_bps);
+    const o=document.getElementById('obi');o.textContent=fmt(s.obi_raw,3);
     o.className='value '+(s.obi_raw>0?'pos':'neg');
-    const z=document.getElementById('obiz');z.textContent=s.obi_z.toFixed(2);
+    const z=document.getElementById('obiz');z.textContent=fmt(s.obi_z);
     z.className='value '+(s.obi_z>0?'pos':'neg');
+
+    const sig=await(await fetch('/api/signals?n=1')).json();
+    const sigEl=document.getElementById('sig');
+    if(sig.current){
+      sigEl.textContent=sig.current.direction;
+      sigEl.className='value '+sig.current.direction.toLowerCase();
+    }
+
+    const pa=await(await fetch('/api/paper?n=15')).json();
+    const st=pa.stats;
+    const pnlEl=document.getElementById('pnl');
+    pnlEl.textContent=fmt(st.total_pnl);
+    pnlEl.className='value '+(st.total_pnl>0?'pos':st.total_pnl<0?'neg':'flat');
+    document.getElementById('wr').textContent=st.n_trades?((st.win_rate*100).toFixed(1)+'%'):'—';
+    document.getElementById('nt').textContent=st.n_trades+' ('+st.n_long+'L/'+st.n_short+'S)';
+    document.getElementById('avg').textContent=st.n_trades?fmt(st.avg_pnl):'—';
+
+    const wrap=document.getElementById('openpos-wrap');
+    if(pa.open){
+      wrap.style.display='block';
+      const sd=document.getElementById('op-side');
+      sd.textContent=pa.open.direction;sd.className='value '+pa.open.direction.toLowerCase();
+      document.getElementById('op-entry').textContent=fmt(pa.open.entry_price);
+      document.getElementById('op-cur').textContent=fmt(pa.open.current_price);
+      document.getElementById('op-age').textContent=Math.round(pa.open.age_sec);
+      const upe=document.getElementById('op-pnl');
+      upe.textContent=fmt(pa.open.unrealized_pnl_usd);
+      upe.className='value '+(pa.open.unrealized_pnl_usd>0?'pos':'neg');
+    } else { wrap.style.display='none'; }
+
+    const tbody=document.querySelector('#trades tbody');
+    if(pa.recent_trades.length===0){
+      tbody.innerHTML='<tr><td colspan="7" style="color:#7a8b99;text-align:center;padding:14px;">no trades yet</td></tr>';
+    } else {
+      tbody.innerHTML='';
+      pa.recent_trades.slice().reverse().forEach(t=>{
+        const tr=document.createElement('tr');
+        tr.innerHTML='<td>'+tstr(t.exit_ts)+'</td>'
+          +'<td>'+t.direction+'</td>'
+          +'<td>'+fmt(t.entry_price)+'</td>'
+          +'<td>'+fmt(t.exit_price)+'</td>'
+          +'<td class="'+(t.pnl_usd>0?'pos':'neg')+'">'+fmt(t.pnl_usd)+'</td>'
+          +'<td>'+t.exit_reason+'</td>'
+          +'<td>'+fmt(t.entry_obi_z)+'</td>';
+        tbody.appendChild(tr);
+      });
+    }
+
     document.getElementById('status').textContent='ws '+(s.ws_connected?'connected':'disconnected')+' · rolling window '+s.rolling_window_n+'/3600';
+
     const h=await(await fetch('/api/history?n=300')).json();drawChart(h);
   }catch(e){document.getElementById('status').textContent='error: '+e.message;}
 }
 function drawChart(h){
-  ctx.clearRect(0,0,c.width,c.height);if(h.length<2)return;
-  const W=c.width,H=c.height,pad=24;
+  ctx.clearRect(0,0,canv.width,canv.height);if(h.length<2)return;
+  const W=canv.width,H=canv.height,pad=24;
   const zs=h.map(p=>p.obi_z);
   const mn=Math.min(-3,Math.min(...zs)),mx=Math.max(3,Math.max(...zs));
   const xs=i=>pad+(W-2*pad)*i/(h.length-1);
